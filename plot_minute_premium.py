@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minute-bar premium chart for 7709 vs Synthetic NAV (660 KRW 2x)."""
+"""Minute-bar premium chart for 7709 vs Synthetic NAV (660 KRW or Binance 2x)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,11 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+from binance_data import (
+    DEFAULT_SYMBOL as DEFAULT_BINANCE_SYMBOL,
+    fetch_binance_anchor_closes,
+    fetch_binance_minute_history,
+)
 from market_data import connect_ibkr, fetch_closes, fetch_minute_history
 
 from read_7709_nav import (
@@ -24,6 +29,8 @@ from read_7709_nav import (
 
 DEFAULT_PRODUCT_TICKER = "7709.HK"
 DEFAULT_OUTPUT = DEFAULT_LOG_DIR / "7709_minute_premium.html"
+SIGNAL_KRW = "krw"
+SIGNAL_BINANCE = "binance"
 
 HKT = ZoneInfo("Asia/Hong_Kong")
 KST = ZoneInfo("Asia/Seoul")
@@ -63,28 +70,32 @@ def either_market_open(ts: datetime) -> bool:
     return is_krx_open(ts) or is_hkex_open(ts)
 
 
-def resolve_underlying_krw(
+def resolve_underlying_px(
     ts: datetime,
-    asof_1m_krw: float,
-    krw_closes: dict[date, float],
+    asof_1m: float,
+    anchor_closes: dict[date, float],
+    *,
+    signal: str,
 ) -> tuple[float, str]:
     """
-    During KRX continuous session (and lunch): use 1m Close.
-    After KRX close (or on KRX holiday): snap to IBKR *daily* close so
-    Synthetic NAV / premium align with --validate and official EOD.
+    KRW signal: during KRX session/lunch use 1m; after close snap to daily close.
+    Binance signal: always use 1m (24h); after KRX close still use live perp.
     """
+    if signal == SIGNAL_BINANCE:
+        return float(asof_1m), "1m"
+
     hkt = ts.astimezone(HKT)
     t = hkt.time()
 
     if is_krx_open(ts) or _in_window(t, *KRX_LUNCH):
-        return float(asof_1m_krw), "1m"
+        return float(asof_1m), "1m"
 
     kst_day = ts.astimezone(KST).date()
-    candidates = [d for d in krw_closes if d <= kst_day]
+    candidates = [d for d in anchor_closes if d <= kst_day]
     if candidates:
-        return float(krw_closes[max(candidates)]), "daily"
+        return float(anchor_closes[max(candidates)]), "daily"
 
-    return float(asof_1m_krw), "1m"
+    return float(asof_1m), "1m"
 
 
 def filter_open_sessions(df: pd.DataFrame) -> pd.DataFrame:
@@ -101,10 +112,10 @@ def category_label(ts: datetime) -> str:
 def previous_anchor_date(
     day: date,
     nav_dates: list[date],
-    krw_closes: dict[date, float],
+    anchor_closes: dict[date, float],
 ) -> date | None:
-    """Latest official NAV date strictly before `day` that has a 660 close."""
-    candidates = [d for d in nav_dates if d < day and d in krw_closes]
+    """Latest official NAV date strictly before `day` that has an underlying close."""
+    candidates = [d for d in nav_dates if d < day and d in anchor_closes]
     return max(candidates) if candidates else None
 
 
@@ -112,11 +123,13 @@ def build_minute_premium(
     product_1m: pd.DataFrame,
     underlying_1m: pd.DataFrame,
     nav_by_date: dict[date, object],
-    krw_closes: dict[date, float],
+    anchor_closes: dict[date, float],
+    *,
+    signal: str = SIGNAL_KRW,
 ) -> pd.DataFrame:
     nav_dates = sorted(nav_by_date)
-    # Forward-fill 660 onto 7709 timeline (as-of merge in HKT).
-    u = underlying_1m[["Close"]].rename(columns={"Close": "underlying_krw"})
+    # Forward-fill underlying onto 7709 timeline (as-of merge in HKT).
+    u = underlying_1m[["Close"]].rename(columns={"Close": "underlying_px"})
     p = product_1m[["Close"]].rename(columns={"Close": "product_hkd"})
     merged = pd.merge_asof(
         p.sort_index(),
@@ -129,19 +142,19 @@ def build_minute_premium(
     rows: list[dict] = []
     for ts, row in merged.iterrows():
         day = ts.astimezone(HKT).date()
-        anchor_date = previous_anchor_date(day, nav_dates, krw_closes)
+        anchor_date = previous_anchor_date(day, nav_dates, anchor_closes)
         if anchor_date is None:
             continue
-        if pd.isna(row["product_hkd"]) or pd.isna(row["underlying_krw"]):
+        if pd.isna(row["product_hkd"]) or pd.isna(row["underlying_px"]):
             continue
 
         anchor_nav = float(nav_by_date[anchor_date].nav_per_unit)
-        anchor_krw = float(krw_closes[anchor_date])
-        underlying_krw, underlying_source = resolve_underlying_krw(
-            ts, float(row["underlying_krw"]), krw_closes
+        anchor_px = float(anchor_closes[anchor_date])
+        underlying_px, underlying_source = resolve_underlying_px(
+            ts, float(row["underlying_px"]), anchor_closes, signal=signal
         )
         levered_ret = (
-            LEVERAGE_FACTOR * (underlying_krw - anchor_krw) / anchor_krw
+            LEVERAGE_FACTOR * (underlying_px - anchor_px) / anchor_px
         )
         synthetic_nav = anchor_nav * (1 + levered_ret)
         product_px = float(row["product_hkd"])
@@ -151,7 +164,7 @@ def build_minute_premium(
             {
                 "ts": ts,
                 "product_hkd": product_px,
-                "underlying_krw": underlying_krw,
+                "underlying_px": underlying_px,
                 "underlying_source": underlying_source,
                 "anchor_date": anchor_date,
                 "anchor_nav": anchor_nav,
@@ -458,10 +471,11 @@ def build_figure(
 
     t0 = plot_df.index.min()
     t1 = plot_df.index.max()
+    signal_tag = "Binance" if "binance" in source_label.lower() else "660"
     subtitle = (
         f"source={source_label} · "
         f"{t0.strftime('%Y-%m-%d')} → {t1.strftime('%Y-%m-%d')} · "
-        f"Syn NAV = prior NAV × (1+{LEVERAGE_FACTOR}×660) · "
+        f"Syn NAV = prior NAV × (1+{LEVERAGE_FACTOR}×{signal_tag}) · "
         "open sessions only · green=KRX · blue=HKEX"
     )
 
@@ -524,10 +538,10 @@ def build_figure(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Plot minute-bar 7709 premium vs Synthetic NAV (IBKR)"
+        description="Plot minute-bar 7709 premium vs Synthetic NAV (IBKR / Binance)"
     )
     parser.add_argument("--csv-dir", type=Path, default=DEFAULT_CSV_DIR)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output", type=Path, default=None)
     parser.add_argument(
         "--period",
         default="14d",
@@ -535,37 +549,95 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--product-ticker", default=DEFAULT_PRODUCT_TICKER)
     parser.add_argument("--underlying-ticker", default=DEFAULT_UNDERLYING_TICKER)
+    parser.add_argument(
+        "--signal",
+        choices=(SIGNAL_KRW, SIGNAL_BINANCE),
+        default=SIGNAL_KRW,
+        help=(
+            "Underlying return signal for Synthetic NAV: "
+            f"'{SIGNAL_KRW}' = KRX 660 (default), "
+            f"'{SIGNAL_BINANCE}' = Binance {DEFAULT_BINANCE_SYMBOL}"
+        ),
+    )
+    parser.add_argument(
+        "--binance-symbol",
+        default=DEFAULT_BINANCE_SYMBOL,
+        help=f"Binance USDT-M symbol when --signal binance (default: {DEFAULT_BINANCE_SYMBOL})",
+    )
+    parser.add_argument(
+        "--refresh-binance",
+        action="store_true",
+        help="Force refresh Binance 1m cache",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.output is None:
+        suffix = "binance" if args.signal == SIGNAL_BINANCE else "krw"
+        args.output = DEFAULT_LOG_DIR / f"7709_minute_premium_{suffix}.html"
+        # Keep old default path for krw so existing docs still work.
+        if args.signal == SIGNAL_KRW:
+            args.output = DEFAULT_OUTPUT
+
     records = sorted(read_all_records(args.csv_dir), key=lambda r: r.trade_date)
     if not records:
         raise SystemExit("No xlsx records found")
 
     nav_by_date = {r.trade_date: r for r in records}
+    trade_dates = [r.trade_date for r in records]
 
-    print("Connecting to IBKR for daily closes + 1m bars...")
+    print("Connecting to IBKR for 7709 1m bars...")
     ib = connect_ibkr()
     try:
-        krw_closes = fetch_closes(
-            args.underlying_ticker, [r.trade_date for r in records], ib=ib
-        )
-        print(
-            f"Fetching 1m bars (ibkr) for "
-            f"{args.product_ticker} and {args.underlying_ticker}..."
-        )
         product_1m, _ = fetch_minute_history(
             args.product_ticker, period=args.period, ib=ib
         )
-        underlying_1m, _ = fetch_minute_history(
-            args.underlying_ticker, period=args.period, ib=ib
-        )
+        if args.signal == SIGNAL_KRW:
+            print(
+                f"Fetching KRW closes + 1m for {args.underlying_ticker}..."
+            )
+            anchor_closes = fetch_closes(
+                args.underlying_ticker, trade_dates, ib=ib
+            )
+            underlying_1m, _ = fetch_minute_history(
+                args.underlying_ticker, period=args.period, ib=ib
+            )
+            source_label = "ibkr:660"
+        else:
+            print(
+                f"Fetching Binance {args.binance_symbol} "
+                f"anchor closes @ KRX close + 1m ({args.period})..."
+            )
+            # Product 1m still needs IBKR; disconnect before long Binance pull.
+            underlying_1m = None
+            anchor_closes = None
+            source_label = f"binance:{args.binance_symbol}"
     finally:
         ib.disconnect()
 
-    minute_df = build_minute_premium(product_1m, underlying_1m, nav_by_date, krw_closes)
+    if args.signal == SIGNAL_BINANCE:
+        anchor_closes = fetch_binance_anchor_closes(
+            trade_dates, symbol=args.binance_symbol
+        )
+        underlying_1m = fetch_binance_minute_history(
+            period=args.period,
+            symbol=args.binance_symbol,
+            refresh=args.refresh_binance,
+        )
+        if underlying_1m.empty:
+            raise SystemExit("No Binance 1m bars returned")
+
+    assert underlying_1m is not None and anchor_closes is not None
+
+    minute_df = build_minute_premium(
+        product_1m,
+        underlying_1m,
+        nav_by_date,
+        anchor_closes,
+        signal=args.signal,
+    )
     before = len(minute_df)
     minute_df = filter_open_sessions(minute_df)
     if minute_df.empty:
@@ -581,15 +653,15 @@ def main() -> None:
         xlsx_df,
         session_events,
         nav_by_date,
-        source_label="ibkr",
+        source_label=source_label,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     fig.write_html(args.output, include_plotlyjs="cdn")
-    print(f"Wrote {args.output}")
+    print(f"open {args.output}")
     print(
-        f"Minute points: {len(minute_df)} (filtered from {before}; "
-        f"skipped {before - len(minute_df)} closed-session bars) | "
-        f"xlsx dots: {len(xlsx_df)} | "
+        f"signal={args.signal} | Minute points: {len(minute_df)} "
+        f"(filtered from {before}; skipped {before - len(minute_df)} "
+        f"closed-session bars) | xlsx dots: {len(xlsx_df)} | "
         f"range: {minute_df.index.min()} → {minute_df.index.max()}"
     )
     print(

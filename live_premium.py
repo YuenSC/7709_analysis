@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Live premium for 7709 using synthetic NAV from official NAV + 660 KRW 2x."""
+"""Live premium for 7709 using synthetic NAV from official NAV + 2x underlying.
+
+Underlying *signal* can be KRX 660 (KRW) or Binance SKHYNIXUSDT perp.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +13,11 @@ from datetime import date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from binance_data import (
+    DEFAULT_SYMBOL as DEFAULT_BINANCE_SYMBOL,
+    fetch_binance_anchor_closes,
+    fetch_binance_last,
+)
 from market_data import connect_ibkr, fetch_closes, fetch_ibkr_last_bar
 from read_7709_nav import (
     DEFAULT_CSV_DIR,
@@ -24,6 +32,8 @@ from read_7709_nav import (
 )
 
 DEFAULT_PRODUCT_TICKER = "7709.HK"
+SIGNAL_KRW = "krw"
+SIGNAL_BINANCE = "binance"
 KST = ZoneInfo("Asia/Seoul")
 HKT = ZoneInfo("Asia/Hong_Kong")
 KRX_OPEN = time(9, 0)
@@ -143,18 +153,33 @@ def format_pct(value: float) -> str:
     return f"{value:+.2f}%"
 
 
+def signal_labels(signal: str) -> tuple[str, str]:
+    """Return (short_name, unit_hint) for report rows."""
+    if signal == SIGNAL_BINANCE:
+        return "Binance SKHYNIXUSDT", "USDT"
+    return "660", "KRW"
+
+
+def format_underlying_price(price: float, signal: str) -> str:
+    if signal == SIGNAL_BINANCE:
+        return f"{price:,.4f}"
+    return f"{price:,.0f}"
+
+
 def build_live_report(
     *,
+    signal: str,
     anchor_date: date,
     anchor_nav_hkd: float,
-    anchor_underlying_krw: float,
+    anchor_underlying: float,
     product_quote: LiveQuote,
     underlying_quote: LiveQuote,
     official_premium_pct: float | None,
 ) -> str:
     session = session_status()
+    name, unit = signal_labels(signal)
     synthetic = compute_synthetic_nav(
-        anchor_nav_hkd, anchor_underlying_krw, underlying_quote.price
+        anchor_nav_hkd, anchor_underlying, underlying_quote.price
     )
     synthetic = SyntheticNavResult(
         anchor_date=anchor_date,
@@ -176,18 +201,20 @@ def build_live_report(
 
     rows = [
         ["產品", f"{PRODUCT_CODE} {PRODUCT_NAME}"],
+        ["Syn 信號", f"{signal} ({name})"],
         ["官方 NAV 日期", anchor_date.isoformat()],
         ["官方 NAV/單位 (HKD)", f"{anchor_nav_hkd:,.4f}"],
         [
-            f"660 錨點 (KRW, {anchor_date})",
-            f"{anchor_underlying_krw:,.0f}",
+            f"{name} 錨點 ({unit}, {anchor_date} KRX close)",
+            format_underlying_price(anchor_underlying, signal),
         ],
         [
-            "660 現價 (KRW)",
-            f"{underlying_quote.price:,.0f}  ({underlying_quote.source})",
+            f"{name} 現價 ({unit})",
+            f"{format_underlying_price(underlying_quote.price, signal)}"
+            f"  ({underlying_quote.source})",
         ],
-        ["660 as-of", underlying_quote.as_of.isoformat()],
-        ["660 KRW 2x 累積 (%)", format_pct(synthetic.levered_return_pct)],
+        [f"{name} as-of", underlying_quote.as_of.isoformat()],
+        [f"{name} 2x 累積 (%)", format_pct(synthetic.levered_return_pct)],
         ["Synthetic NAV (HKD)", f"{synthetic.synthetic_nav_hkd:,.4f}"],
         [
             "7709 市價 (HKD)",
@@ -205,7 +232,10 @@ def build_live_report(
 
     lines = [
         f"Live premium for {PRODUCT_CODE}",
-        f"模型: Synthetic NAV = 官方 NAV × (1 + {LEVERAGE_FACTOR} × 660 KRW 變動)",
+        (
+            f"模型: Synthetic NAV = 官方 NAV × (1 + {LEVERAGE_FACTOR} × "
+            f"{name} 變動，相對錨點日 KRX close)"
+        ),
         f"Session: KRX={'open' if session.krx_open else 'closed'}  "
         f"HKEX={'open' if session.hkex_open else 'closed'}",
         "",
@@ -220,9 +250,15 @@ def build_live_report(
             f"- 警告: 官方 NAV 日期 ({anchor_date}) 早於今日，"
             "Synthetic 係用上一個已公布 NAV 作錨點。"
         )
-    if underlying_is_stale(anchor_date, underlying_quote, session):
+    if signal == SIGNAL_KRW and underlying_is_stale(
+        anchor_date, underlying_quote, session
+    ):
         lines.append(
             "- 警告: 660 報價日期早於今日（可能休市／未更新）。"
+        )
+    if signal == SIGNAL_BINANCE:
+        lines.append(
+            "- 注意: Binance 信號含 perp basis／funding；官方產品跟蹤係 KRX 660 KRW。"
         )
     return "\n".join(lines)
 
@@ -316,7 +352,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             f"Live premium for {PRODUCT_CODE} using synthetic NAV "
-            f"(official NAV + {DEFAULT_UNDERLYING_TICKER} KRW {LEVERAGE_FACTOR}x)"
+            f"(official NAV + {LEVERAGE_FACTOR}x underlying signal)"
         )
     )
     parser.add_argument(
@@ -339,12 +375,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--underlying-ticker",
         default=DEFAULT_UNDERLYING_TICKER,
-        help=f"IBKR logical ticker for underlying (default: {DEFAULT_UNDERLYING_TICKER})",
+        help=f"IBKR logical ticker for KRX 660 (default: {DEFAULT_UNDERLYING_TICKER})",
+    )
+    parser.add_argument(
+        "--signal",
+        choices=(SIGNAL_KRW, SIGNAL_BINANCE),
+        default=SIGNAL_KRW,
+        help=(
+            "Underlying return signal for Synthetic NAV: "
+            f"'{SIGNAL_KRW}' = KRX 660 (default), "
+            f"'{SIGNAL_BINANCE}' = Binance {DEFAULT_BINANCE_SYMBOL}"
+        ),
+    )
+    parser.add_argument(
+        "--binance-symbol",
+        default=DEFAULT_BINANCE_SYMBOL,
+        help=f"Binance USDT-M symbol when --signal binance (default: {DEFAULT_BINANCE_SYMBOL})",
     )
     parser.add_argument(
         "--validate",
         action="store_true",
-        help="Backtest synthetic NAV / premium vs historical xlsx and EOD prices",
+        help="Backtest synthetic NAV / premium vs historical xlsx and EOD prices (KRW only)",
     )
     return parser.parse_args()
 
@@ -354,6 +405,8 @@ def main() -> None:
     setup_logging(args.log_dir)
 
     if args.validate:
+        if args.signal != SIGNAL_KRW:
+            raise SystemExit("--validate only supports --signal krw (official product tracks KRX)")
         report = run_validate(args.csv_dir, args.product_ticker, args.underlying_ticker)
         print(report)
         return
@@ -368,6 +421,49 @@ def main() -> None:
         raise SystemExit(1)
 
     anchor = max(records, key=lambda record: record.trade_date)
+
+    if args.signal == SIGNAL_BINANCE:
+        logging.info(
+            "Fetching Binance anchor @ KRX close %s and live %s",
+            anchor.trade_date,
+            args.binance_symbol,
+        )
+        anchor_closes = fetch_binance_anchor_closes(
+            [anchor.trade_date], symbol=args.binance_symbol
+        )
+        anchor_px = anchor_closes.get(anchor.trade_date)
+        if anchor_px is None:
+            logging.error(
+                "Missing Binance price at KRX close on anchor date %s",
+                anchor.trade_date,
+            )
+            raise SystemExit(1)
+        bn_price, bn_asof, bn_source = fetch_binance_last(args.binance_symbol)
+        underlying_quote = LiveQuote(price=bn_price, as_of=bn_asof, source=bn_source)
+
+        ib = connect_ibkr()
+        try:
+            product_quote = fetch_live_quote(
+                args.product_ticker,
+                session_tz=HKT,
+                prefer_intraday=True,
+                ib=ib,
+            )
+        finally:
+            ib.disconnect()
+
+        report = build_live_report(
+            signal=SIGNAL_BINANCE,
+            anchor_date=anchor.trade_date,
+            anchor_nav_hkd=anchor.nav_per_unit,
+            anchor_underlying=anchor_px,
+            product_quote=product_quote,
+            underlying_quote=underlying_quote,
+            official_premium_pct=anchor.premium_discount_pct,
+        )
+        print(report)
+        return
+
     ib = connect_ibkr()
     try:
         krw_closes = fetch_closes(args.underlying_ticker, [anchor.trade_date], ib=ib)
@@ -401,9 +497,10 @@ def main() -> None:
         ib.disconnect()
 
     report = build_live_report(
+        signal=SIGNAL_KRW,
         anchor_date=anchor.trade_date,
         anchor_nav_hkd=anchor.nav_per_unit,
-        anchor_underlying_krw=anchor_krw,
+        anchor_underlying=anchor_krw,
         product_quote=product_quote,
         underlying_quote=underlying_quote,
         official_premium_pct=anchor.premium_discount_pct,

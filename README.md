@@ -26,6 +26,16 @@
 
 ---
 
+## Notion 筆記
+
+| 頁面 | 內容 |
+|------|------|
+| [Reference Material](https://app.notion.com/p/polaris-lab/Reference-Metarial-3a1b5ff3ac2e804e801acc82fa20cbef) | 官方 NAV 表、CSOP xlsx／招股書 PDF |
+| [Synthetic NAV Analysis](https://app.notion.com/p/polaris-lab/Synthetic-NAV-Analysis-3a1b5ff3ac2e80beb78ace5c6ff082ca) | Syn NAV 公式、EOD 驗證、7/6 outlier |
+| [Hedge Size Analysis](https://app.notion.com/p/polaris-lab/Hedge-Size-Analysis-3a2b5ff3ac2e8051b1c4fdbaaf3d41e9) | Long 7709 + short 660／Binance 正確對沖名義 |
+
+---
+
 ## 快速開始
 
 需要 [uv](https://github.com/astral-sh/uv)、Python ≥ 3.11，以及已開 API 的 **TWS／IB Gateway**。
@@ -64,19 +74,28 @@ uv run python read_7709_nav.py \
 ### 2. 即時溢價（Synthetic NAV）
 
 ```bash
+# 預設：用 KRX 660 KRW 計 Syn NAV
 uv run python live_premium.py
-uv run python live_premium.py --validate   # EOD 歷史驗證
+
+# 改用 Binance SKHYNIXUSDT 回報作信號（錨點仍係官方 NAV 日、perp @ KRX close）
+uv run python live_premium.py --signal binance
+
+uv run python live_premium.py --validate   # EOD 歷史驗證（只支援 --signal krw）
 ```
 
 ### 3. 分鐘溢／折圖
 
 ```bash
-# 拉最近 14 日 1m 並 cache
+# 拉最近 14 日 1m 並 cache（IBKR 660）
 uv run python market_data.py --period 14d --refresh
 
-# 畫圖（預設 14d；會再用同一 cache）
+# 畫圖（預設 KRW 信號）
 uv run python plot_minute_premium.py --period 14d
 open logs/7709_minute_premium.html
+
+# Binance 信號（會 cache 到 data/cache/binance/）
+uv run python plot_minute_premium.py --period 14d --signal binance --refresh-binance
+open logs/7709_minute_premium_binance.html
 ```
 
 ### 4. CSOP iNAV vs Synthetic vs 官方 NAV
@@ -186,10 +205,11 @@ xlsx 官方溢/折 (%) = (7709收市 − 當日官方 NAV) / 當日官方 NAV ×
 ```
 7709-analysis/
 ├── read_7709_nav.py          # 日終 NAV 表 + IBKR 對標
-├── live_premium.py           # 即時 Synthetic NAV / EOD 驗證
+├── live_premium.py           # 即時 Synthetic NAV / EOD 驗證（--signal krw|binance）
+├── binance_data.py           # Binance SKHYNIXUSDT public REST（Syn 信號）
 ├── compare_inav_synthetic.py # CSOP iNAV (DB) vs Syn vs 官方 NAV
 ├── db.py                     # Timescale URL clean + connect
-├── plot_minute_premium.py    # 分鐘溢折 Plotly HTML
+├── plot_minute_premium.py    # 分鐘溢折 Plotly HTML（--signal krw|binance）
 ├── market_data.py            # IBKR 1m／日線／FX + cache
 ├── pyproject.toml            # uv；openpyxl、plotly、ib_insync、psycopg…
 ├── .env.example              # IBKR_HOST / PORT / CLIENT_ID
@@ -276,7 +296,8 @@ EOD 驗證（`live_premium.py --validate`，IBKR 日線）：
 
 - **韓休港開**（如 2026-07-17 憲法日）：NAV 凍結、7709 仍交易 → 可出現大幅折讓（xlsx ≈ −23%），屬假期錯位，唔等於 660 當日真跌。
 - 港股 15:59 ≠ 日收；日收多在收市競價（約 16:08）。
-- **7/6** 等 outlier：官方 NAV 可明顯跑輸機械 2×；詳見 Notion Synthetic NAV Analysis。
+- **7/6** 等 outlier：官方 NAV 可明顯跑輸機械 2×；詳見 [Synthetic NAV Analysis](https://app.notion.com/p/polaris-lab/Synthetic-NAV-Analysis-3a1b5ff3ac2e80beb78ace5c6ff082ca)。
+- 日內對沖 sizing：詳見 [Hedge Size Analysis](https://app.notion.com/p/polaris-lab/Hedge-Size-Analysis-3a2b5ff3ac2e8051b1c4fdbaaf3d41e9)。
 
 ---
 
@@ -318,12 +339,15 @@ uv run python read_7709_nav.py
 
 # Live / 驗證
 uv run python live_premium.py
+uv run python live_premium.py --signal binance
 uv run python live_premium.py --validate
 
 # IBKR 14 日 1m + 圖
 uv run python market_data.py --period 14d --refresh
 uv run python plot_minute_premium.py --period 14d
+uv run python plot_minute_premium.py --period 14d --signal binance
 open logs/7709_minute_premium.html
+open logs/7709_minute_premium_binance.html
 
 # iNAV vs Syn vs 官方（需 Doppler）
 doppler run -- uv run python compare_inav_synthetic.py --cache-only --period 21d
