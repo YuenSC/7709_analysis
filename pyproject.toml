@@ -1,0 +1,17 @@
+[project]
+name = "7709-analysis"
+version = "0.1.0"
+description = "Read daily NAV data for 7709 南方東英SK海力士每日槓桿(2x)產品"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "ib-insync>=0.9.86",
+    "matplotlib>=3.11.0",
+    "openpyxl>=3.1.0",
+    "pandas>=2.2.0",
+    "plotly>=6.9.0",
+    "psycopg[binary]>=3.2",
+]
+
+[tool.uv]
+package = false
