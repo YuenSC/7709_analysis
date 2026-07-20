@@ -34,6 +34,13 @@
 | [Synthetic NAV Analysis](https://app.notion.com/p/polaris-lab/Synthetic-NAV-Analysis-3a1b5ff3ac2e80beb78ace5c6ff082ca) | Syn NAV 公式、EOD 驗證、7/6 outlier |
 | [Hedge Size Analysis](https://app.notion.com/p/polaris-lab/Hedge-Size-Analysis-3a2b5ff3ac2e8051b1c4fdbaaf3d41e9) | Long 7709 + short 660／Binance 正確對沖名義 |
 
+## 相關連結
+
+| 連結 | 用途 |
+|------|------|
+| [HKEX Listed Company Information Title Search](https://www1.hkexnews.hk/search/titlesearch.xhtml) | 港交所上市文件標題搜尋（公告／招股書等） |
+| `uv run python fetch_hkex_xlsx.py` | 由 Title Search 拉 7709 每日交易資料 `*_c.xlsx` → `csv/` |
+
 ---
 
 ## 快速開始
@@ -44,7 +51,16 @@
 uv sync
 ```
 
-新的 CSOP 日報放入 `csv/` 後再跑下列指令。
+CSOP 日報可手動放入 `csv/`，或用 HKEXnews 自動下載：
+
+```bash
+# 預設：今日往前 45 日；已存在嘅檔會 skip
+uv run python fetch_hkex_xlsx.py
+
+# 指定區間／只列出連結
+uv run python fetch_hkex_xlsx.py --from 2026-06-01 --to 2026-07-20
+uv run python fetch_hkex_xlsx.py --dry-run
+```
 
 ### 0. 確認 IBKR 連線
 
@@ -205,6 +221,7 @@ xlsx 官方溢/折 (%) = (7709收市 − 當日官方 NAV) / 當日官方 NAV ×
 ```
 7709-analysis/
 ├── read_7709_nav.py          # 日終 NAV 表 + IBKR 對標
+├── fetch_hkex_xlsx.py        # 由 HKEXnews 拉 CSOP 每日 xlsx → csv/
 ├── live_premium.py           # 即時 Synthetic NAV / EOD 驗證（--signal krw|binance）
 ├── binance_data.py           # Binance SKHYNIXUSDT public REST（Syn 信號）
 ├── compare_inav_synthetic.py # CSOP iNAV (DB) vs Syn vs 官方 NAV
@@ -231,7 +248,8 @@ xlsx 官方溢/折 (%) = (7709收市 − 當日官方 NAV) / 當日官方 NAV ×
 
 | 來源 | 用途 |
 |------|------|
-| `csv/*.xlsx` | 官方 NAV、設單位、AUM、溢／折 |
+| `csv/*.xlsx`（手動或 `fetch_hkex_xlsx.py`） | 官方 NAV、設單位、AUM、溢／折 |
+| [HKEXnews Title Search](https://www1.hkexnews.hk/search/titlesearch.xhtml) | 7709 槓桿及反向產品交易資料 xlsx |
 | IBKR TWS（SEHK 7709、KRX 000660、Forex USDKRW） | 日線對標、1m、即時、匯率 |
 | Timescale `etf_inav_snapshots`（Doppler `DATABASE_URL_TSDB_MARKET`） | CSOP iNAV 歷史（`HK.7709`） |
 | `2026071500705_c.pdf` | 產品規格、重置、iNAV |

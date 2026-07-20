@@ -166,6 +166,37 @@ def format_underlying_price(price: float, signal: str) -> str:
     return f"{price:,.0f}"
 
 
+def resolve_anchor_record(
+    records: list,
+    closes: dict[date, float],
+    *,
+    label: str,
+):
+    """Newest official NAV day that also has an underlying close (skip holidays)."""
+    ordered = sorted(records, key=lambda r: r.trade_date, reverse=True)
+    skipped: list[date] = []
+    for record in ordered:
+        px = closes.get(record.trade_date)
+        if px is not None:
+            if skipped:
+                logging.warning(
+                    "Anchor skipped %s (no %s close): %s → using %s",
+                    label,
+                    label,
+                    ", ".join(d.isoformat() for d in skipped),
+                    record.trade_date.isoformat(),
+                )
+            return record, float(px)
+        skipped.append(record.trade_date)
+
+    logging.error(
+        "No %s close found for any official NAV date (tried %s)",
+        label,
+        ", ".join(d.isoformat() for d in skipped) or "(none)",
+    )
+    raise SystemExit(1)
+
+
 def build_live_report(
     *,
     signal: str,
@@ -420,24 +451,28 @@ def main() -> None:
         logging.error("No xlsx records found in %s", args.csv_dir)
         raise SystemExit(1)
 
-    anchor = max(records, key=lambda record: record.trade_date)
+    # Walk newest → older until NAV date has an underlying close (e.g. skip KRX holidays).
+    candidate_dates = sorted({r.trade_date for r in records}, reverse=True)
 
     if args.signal == SIGNAL_BINANCE:
         logging.info(
-            "Fetching Binance anchor @ KRX close %s and live %s",
-            anchor.trade_date,
+            "Resolving Binance anchor @ KRX close (candidates %s…%s) for %s",
+            candidate_dates[0],
+            candidate_dates[min(4, len(candidate_dates) - 1)],
             args.binance_symbol,
         )
+        # Fetch a short recent window first; expand only if needed.
+        lookback = candidate_dates[:10]
         anchor_closes = fetch_binance_anchor_closes(
-            [anchor.trade_date], symbol=args.binance_symbol
+            lookback, symbol=args.binance_symbol
         )
-        anchor_px = anchor_closes.get(anchor.trade_date)
-        if anchor_px is None:
-            logging.error(
-                "Missing Binance price at KRX close on anchor date %s",
-                anchor.trade_date,
+        if not any(d in anchor_closes for d in lookback):
+            anchor_closes = fetch_binance_anchor_closes(
+                candidate_dates, symbol=args.binance_symbol
             )
-            raise SystemExit(1)
+        anchor, anchor_px = resolve_anchor_record(
+            records, anchor_closes, label="Binance"
+        )
         bn_price, bn_asof, bn_source = fetch_binance_last(args.binance_symbol)
         underlying_quote = LiveQuote(price=bn_price, as_of=bn_asof, source=bn_source)
 
@@ -466,20 +501,16 @@ def main() -> None:
 
     ib = connect_ibkr()
     try:
-        krw_closes = fetch_closes(args.underlying_ticker, [anchor.trade_date], ib=ib)
-        anchor_krw = krw_closes.get(anchor.trade_date)
-        if anchor_krw is None:
-            logging.error(
-                "Missing %s close on anchor date %s",
-                args.underlying_ticker,
-                anchor.trade_date,
-            )
-            raise SystemExit(1)
+        krw_closes = fetch_closes(args.underlying_ticker, candidate_dates, ib=ib)
+        anchor, anchor_krw = resolve_anchor_record(
+            records, krw_closes, label=args.underlying_ticker
+        )
 
         logging.info(
-            "Fetching IBKR live quotes for %s and %s",
+            "Fetching IBKR live quotes for %s and %s (anchor %s)",
             args.product_ticker,
             args.underlying_ticker,
+            anchor.trade_date,
         )
         product_quote = fetch_live_quote(
             args.product_ticker,
